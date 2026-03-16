@@ -1,0 +1,1298 @@
+--[[
+    Eclipse Hub  |  Sniper Arena
+    Key: ECLIPSEV2
+    RightShift = reopen
+]]
+
+repeat task.wait() until game:IsLoaded()
+local Players = game:GetService("Players")
+local LP      = Players.LocalPlayer
+repeat task.wait() until LP.Character
+
+local UIS = game:GetService("UserInputService")
+local RS  = game:GetService("RunService")
+local TS  = game:GetService("TweenService")
+
+-- Character
+local Char, Hum, Root
+local function grab(c)
+    Char = c
+    Hum  = c:WaitForChild("Humanoid", 10)
+    Root = c:WaitForChild("HumanoidRootPart", 10)
+end
+grab(LP.Character)
+LP.CharacterAdded:Connect(function(c) task.wait(.3); grab(c) end)
+
+-- GUI
+local SG = Instance.new("ScreenGui")
+SG.Name = "EclipseHub_SA"; SG.ResetOnSpawn = false; SG.IgnoreGuiInset = true
+pcall(function()
+    if gethui then SG.Parent = gethui()
+    else SG.Parent = game:GetService("CoreGui") end
+end)
+if not SG.Parent then SG.Parent = LP.PlayerGui end
+
+-- Unlocked flag - set true when correct key entered, gates all features
+local unlocked = false
+
+-- State
+local S = {
+    Aimbot    = false,
+    AimKey    = nil,   -- KeyCode or nil
+    AimMB     = nil,   -- 1 or 2 (mouse button) or nil
+    FOV       = 200,
+    FOVColor  = Color3.fromRGB(255, 255, 255),
+    ShowFOV   = true,
+    Smooth    = 5,
+    AimPart   = "Head",
+    TeamCheck = true,
+    TriggerBot     = false,
+    -- ESP
+    ESPBoxColor      = Color3.fromRGB(255, 50,  50),
+    ESPSkeleton          = false,
+    ESPSkeletonColor     = Color3.fromRGB(255, 255, 255),
+    ESPSkeletonThickness = 1,
+    ESPBoxThickness  = 2,        -- 1-6
+    ESPFillOn        = false,
+    ESPFillColor     = Color3.fromRGB(255, 50, 50),
+    ESPFillTransp    = 80,       -- 0-99 (stored as integer, divide by 100)
+    ESPNameColor     = Color3.fromRGB(255, 255, 255),
+    ESPHealthColor   = Color3.fromRGB(80,  255, 80),
+    TriggerKey     = nil,
+    TriggerMB      = nil,
+    TriggerDelay   = 80,    -- ms between shots
+    ESPOn          = false,  -- box outline
+    ESPHpBar       = true,   -- health bar
+    ESPNameTag     = true,   -- name label
+    ESPMaxDist     = 1000,
+    Speed          = 80,
+    SpeedOn        = false,
+    InfJump        = false,
+    NoClip         = false,
+    FlingOnKill    = false,
+    -- Prediction
+    Prediction     = false,
+    PredictStrength = 8,   -- how many frames ahead to predict (1-20)
+    -- Anti-Aim
+    AntiAim        = false,
+    -- Target line color
+    TargetLineColor = Color3.fromRGB(255, 255, 255),
+    AntiAimMode    = "Spin",   -- "Spin" | "Jitter" | "Flat"
+    -- Target line
+    TargetLine     = true,
+}
+
+-- Helpers
+local function cam() return workspace.CurrentCamera end
+local function getC(p) return p and p.Character end
+local function getH(p) local c=getC(p); return c and c:FindFirstChildOfClass("Humanoid") end
+local function getR(p) local c=getC(p); return c and c:FindFirstChild("HumanoidRootPart") end
+local function isEnemy(p)
+    if p == LP then return false end
+    local h = getH(p)
+    if not h or h.Health <= 0 then return false end
+    -- Sniper Arena is FFA - team check still honoured if user enables it
+    if S.TeamCheck and LP.Team and p.Team and p.Team == LP.Team then return false end
+    return true
+end
+
+local bindListening = false
+local MB_ENUM = {
+    [1] = Enum.UserInputType.MouseButton1,
+    [2] = Enum.UserInputType.MouseButton2,
+    [3] = Enum.UserInputType.MouseButton3,
+}
+local MB_MAP = {
+    [Enum.UserInputType.MouseButton1] = 1,
+    [Enum.UserInputType.MouseButton2] = 2,
+    [Enum.UserInputType.MouseButton3] = 3,
+}
+-- Always use IsMouseButtonPressed so mouse1press/release calls don't confuse state
+local function isMBHeld(n)
+    local e = MB_ENUM[n]; if not e then return false end
+    local ok, v = pcall(function() return UIS:IsMouseButtonPressed(e) end)
+    return ok and v
+end
+
+
+
+local function keyHeld(keyK, mbK)
+    -- returns true only if a bind is set AND that key/button is held
+    if not S[keyK] and not S[mbK] then return true end
+    if S[mbK] then return isMBHeld(S[mbK]) end
+    local ok, v = pcall(function() return UIS:IsKeyDown(S[keyK]) end)
+    return ok and v
+end
+
+-- Aimbot REQUIRES a bind - never fires without one being held
+local function aimActive()
+    if not S.AimKey and not S.AimMB then return false end  -- no bind = always off
+    return keyHeld("AimKey", "AimMB")
+end
+
+-- Triggerbot also requires a bind
+local function trigActive()
+    if not S.TriggerKey and not S.TriggerMB then return false end
+    return keyHeld("TriggerKey", "TriggerMB")
+end
+
+-- -- FOV CIRCLE ----------------------------------------------------------------
+-- From zzerexx UniversalAimbot (the most-used working Arsenal aimbot script)
+local fov = nil
+pcall(function()
+    fov = Drawing.new("Circle")
+    fov.Thickness = 1.5
+    fov.NumSides  = 64
+    fov.Color     = Color3.fromRGB(255, 255, 255)
+    fov.Transparency = 1
+    fov.Filled    = false
+    fov.Visible   = false
+end)
+
+-- Target line: drawn from mouse cursor toward locked target
+local targetLine = nil
+pcall(function()
+    targetLine = Drawing.new("Line")
+    targetLine.Thickness    = 1.5
+    targetLine.Color        = Color3.fromRGB(255, 255, 255)
+    targetLine.Transparency = 1
+    targetLine.Visible      = false
+end)
+
+-- -- ANTI-AIM ------------------------------------------------------------------
+-- Uses BodyGyro so rotation replicates server-side (works in real matches).
+-- Direct CFrame sets are local-only and invisible to other players.
+local aaAngle = 0
+local aaGyro  = nil
+
+local function removeAAGyro()
+    if aaGyro and aaGyro.Parent then pcall(function() aaGyro:Destroy() end) end
+    aaGyro = nil
+end
+
+RS.Heartbeat:Connect(function(dt)
+    if not S.AntiAim or not Root then
+        removeAAGyro(); return
+    end
+    pcall(function()
+        -- Create gyro if missing
+        if not aaGyro or not aaGyro.Parent then
+            aaGyro = Instance.new("BodyGyro", Root)
+            aaGyro.MaxTorque = Vector3.new(0, 9e9, 0)
+            aaGyro.P = 9e9; aaGyro.D = 0
+            aaGyro.CFrame = Root.CFrame
+        end
+        if S.AntiAimMode == "Spin" then
+            aaAngle = (aaAngle + 20) % 360
+            aaGyro.CFrame = CFrame.new(Root.Position)
+                * CFrame.Angles(0, math.rad(aaAngle), 0)
+        elseif S.AntiAimMode == "Jitter" then
+            local j = (math.random(0,1) == 0) and 90 or -90
+            aaGyro.CFrame = CFrame.new(Root.Position)
+                * CFrame.Angles(0, math.rad(j), 0)
+        elseif S.AntiAimMode == "Flat" then
+            aaGyro.CFrame = CFrame.new(Root.Position)
+                * CFrame.Angles(math.rad(90), 0, 0)
+        end
+    end)
+end)
+
+-- -- TARGET FINDER -------------------------------------------------------------
+-- Shared raycast params - exclude our own character
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function isVisible(part)
+    -- Raycast from camera to part to check line of sight
+    local camPos = cam().CFrame.Position
+    local dir    = (part.Position - camPos)
+    if Char then rayParams.FilterDescendantsInstances = {Char} end
+    local result = workspace:Raycast(camPos, dir, rayParams)
+    if not result then return true end -- nothing in the way
+    -- Hit something - check if it belongs to the target's character
+    local hitModel = result.Instance:FindFirstAncestorOfClass("Model")
+    local hitChar  = result.Instance.Parent
+    return hitChar == part.Parent or hitModel == part.Parent
+end
+
+local function getTarget()
+    local mouse = UIS:GetMouseLocation()
+    local mPos  = Vector2.new(mouse.X, mouse.Y)
+    local c     = cam()
+    local best, bestD, bestPart = nil, math.huge, nil
+    for _, p in ipairs(Players:GetPlayers()) do
+        if not isEnemy(p) then continue end
+        local char = getC(p); if not char then continue end
+        -- Sniper Arena: everyone in server is in the match
+        local part = char:FindFirstChild(S.AimPart) or char:FindFirstChild("HumanoidRootPart")
+        if not part then continue end
+        local v3, onScreen = c:WorldToViewportPoint(part.Position)
+        if not onScreen or v3.Z <= 0 then continue end
+        local d = (Vector2.new(v3.X, v3.Y) - mPos).Magnitude
+        if d < S.FOV and d < bestD then
+            -- Only lock onto visible targets (not through walls)
+            if isVisible(part) then
+                best = p; bestD = d; bestPart = part
+            end
+        end
+    end
+    return best, bestPart
+end
+
+-- -- PREDICTION SYSTEM -------------------------------------------------------
+-- Tracks each player's velocity by comparing position each frame.
+-- When Prediction is on, getTarget returns an offset aim point instead of
+-- the raw head position, so the shot lands where the player WILL be.
+local playerVelocity = {}  -- [player] = Vector3 velocity
+local playerLastPos  = {}  -- [player] = Vector3 last known position
+
+RS.Heartbeat:Connect(function(dt)
+    if dt <= 0 then return end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LP then continue end
+        local char = getC(p); if not char then continue end
+        local hrp  = char:FindFirstChild("HumanoidRootPart"); if not hrp then continue end
+        local pos  = hrp.Position
+        if playerLastPos[p] then
+            -- Exponential moving average for smooth velocity (reduces jitter)
+            local rawVel = (pos - playerLastPos[p]) / dt
+            local prev   = playerVelocity[p] or rawVel
+            playerVelocity[p] = prev:Lerp(rawVel, 0.35)
+        end
+        playerLastPos[p] = pos
+    end
+end)
+
+local function getPredictedPosition(p, part)
+    if not S.Prediction then return part.Position end
+    local vel = playerVelocity[p]
+    if not vel then return part.Position end
+    -- Estimate bullet travel time based on distance to target
+    local dist    = (part.Position - cam().CFrame.Position).Magnitude
+    -- Sniper bullet travels ~1000 studs/sec in most Roblox sniper games
+    local travelT = dist / 1000
+    -- Add prediction lookahead: PredictStrength frames at ~60fps
+    local lookahead = travelT + (S.PredictStrength / 60)
+    return part.Position + vel * lookahead
+end
+
+-- -- AIMBOT LOOP ---------------------------------------------------------------
+-- Formula: (vector.X - mouse.X) * strength/100  - exact zzerexx method
+RS.RenderStepped:Connect(function()
+    local anyAim = S.Aimbot
+
+    -- Update FOV circle: follows mouse cursor
+    local mouse = UIS:GetMouseLocation()
+    local mV    = Vector2.new(mouse.X, mouse.Y)
+    if fov then
+        fov.Position = mV
+        fov.Radius   = S.FOV
+        fov.Color    = S.FOVColor
+        fov.Visible  = unlocked and S.ShowFOV
+    end
+
+    -- Target line: from cursor toward target, length = how close they are inside FOV
+    local lineTarget, linePart = getTarget()
+    if targetLine then
+        if anyAim and S.TargetLine and linePart then
+            local c2   = cam()
+            local linePos = getPredictedPosition(lineTarget, linePart)
+            local v3t  = c2:WorldToViewportPoint(linePos)
+            local tV   = Vector2.new(v3t.X, v3t.Y)
+            local dist = (tV - mV).Magnitude   -- px distance cursor->target
+            -- line goes from cursor toward target, length = dist (stops AT target)
+            -- but capped to FOV radius so it never extends outside the circle
+            local len  = math.min(dist, S.FOV)
+            local dir  = (tV - mV)
+            if dir.Magnitude > 0 then
+                dir = dir.Unit
+            end
+            targetLine.From        = mV
+            targetLine.To          = mV + dir * len
+            targetLine.Color       = S.TargetLineColor
+            targetLine.Transparency = 1
+            targetLine.Visible     = true
+        else
+            targetLine.Visible = false
+        end
+    end
+
+    if not S.Aimbot or not aimActive() then return end
+    local _, part = getTarget()
+    if not part then return end
+
+    local c     = cam()
+    local mouse = UIS:GetMouseLocation()
+    -- Use predicted position when Prediction is enabled
+    local _, aimPlr = getTarget()
+    local aimPos = aimPlr and getPredictedPosition(aimPlr, part) or part.Position
+    local v3     = c:WorldToViewportPoint(aimPos)
+    local str   = math.max(S.Smooth, 1)
+
+    -- Lower smoothness = harder/faster lock. Higher = more gradual.
+    -- Invert: factor = (51 - str) / 50 so str=1 gives factor=1.0 (instant), str=50 gives 0.02 (slow)
+    local dx   = v3.X - mouse.X
+    local dy   = v3.Y - mouse.Y
+    if math.abs(dx) < 1 and math.abs(dy) < 1 then return end
+    local factor = (51 - str) / 50   -- 1.0 at str=1, 0.02 at str=50
+    local cap    = 60
+    pcall(function()
+        mousemoverel(
+            math.clamp(dx * factor, -cap, cap),
+            math.clamp(dy * factor, -cap, cap)
+        )
+    end)
+end)
+
+
+
+-- -- TRIGGERBOT ---------------------------------------------------------------
+-- When crosshair is over an enemy, simulates a real mouse click (mouse1press/release).
+-- This works in Rivals because it goes through the actual input pipeline,
+-- exactly like the user clicking - no RemoteEvent guessing needed.
+task.spawn(function()
+    local lastShot = 0
+    local pressing = false
+    while true do
+        task.wait(0.01)
+        if not S.TriggerBot then
+            -- release if we were holding
+            if pressing then pcall(mouse1release); pressing = false end
+            continue
+        end
+        if not trigActive() then
+            if pressing then pcall(mouse1release); pressing = false end
+            continue
+        end
+        if os.clock() - lastShot < S.TriggerDelay / 1000 then continue end
+
+        -- Raycast from screen center to detect enemy under crosshair
+        local c  = cam(); if not c then continue end
+        local vp = c.ViewportSize
+        local ray = c:ViewportPointToRay(vp.X/2, vp.Y/2)
+        local rp  = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.FilterDescendantsInstances = Char and {Char} or {}
+        local res = workspace:Raycast(ray.Origin, ray.Direction * 1000, rp)
+
+        local onEnemy = false
+        if res then
+            local inst = res.Instance
+            -- check direct parent and grandparent for a player character
+            local plr = Players:GetPlayerFromCharacter(inst.Parent)
+                     or Players:GetPlayerFromCharacter(inst.Parent and inst.Parent.Parent)
+            if plr and isEnemy(plr) then
+                onEnemy = true
+            end
+        end
+
+        -- Sniper Arena: single-shot rifle, use click not hold
+        if onEnemy and not pressing then
+            pcall(mouse1press)
+            task.wait(0.05)
+            pcall(mouse1release)
+            pressing  = true
+            lastShot  = os.clock()
+        elseif not onEnemy then
+            pressing = false
+        end
+    end
+end)
+
+-- -- ESP -----------------------------------------------------------------------
+local espData = {}
+local function mkESP(p)
+    local ok = pcall(function() Drawing.new("Square"):Remove() end)
+    if not ok then return end
+    local d = {}
+    d.fill   = Drawing.new("Square"); d.fill.Filled=true; d.fill.Color=Color3.fromRGB(255,50,50); d.fill.Transparency=0.8; d.fill.Visible=false
+    d.box    = Drawing.new("Square"); d.box.Filled=false; d.box.Thickness=1.5; d.box.Color=Color3.fromRGB(255,50,50); d.box.Visible=false
+    d.hpBg   = Drawing.new("Square"); d.hpBg.Filled=true; d.hpBg.Color=Color3.fromRGB(0,0,0); d.hpBg.Transparency=0.5; d.hpBg.Visible=false
+    d.hpFill = Drawing.new("Square"); d.hpFill.Filled=true; d.hpFill.Visible=false
+    d.name   = Drawing.new("Text");   d.name.Size=13; d.name.Color=Color3.new(1,1,1); d.name.Outline=true; d.name.Center=true; d.name.Visible=false
+    d.bones  = {}
+    for _=1,14 do
+        local ln = Drawing.new("Line")
+        ln.Thickness=1.2; ln.Color=Color3.new(1,1,1); ln.Transparency=1; ln.Visible=false
+        table.insert(d.bones, ln)
+    end
+    espData[p] = d
+end
+local function hideESP(p)
+    local d = espData[p]; if not d then return end
+    for k, o in pairs(d) do
+        if k ~= "bones" then pcall(function() o.Visible = false end) end
+    end
+    if d.bones then for _,ln in ipairs(d.bones) do pcall(function() ln.Visible=false end) end end
+end
+local function removeESP(p)
+    local d = espData[p]; if not d then return end
+    for k, o in pairs(d) do
+        if k ~= "bones" then pcall(function() o:Remove() end) end
+    end
+    if d.bones then for _,ln in ipairs(d.bones) do pcall(function() ln:Remove() end) end end
+    espData[p] = nil
+end
+Players.PlayerRemoving:Connect(removeESP)
+
+local BONES = {
+    {"Head","UpperTorso"},
+    {"UpperTorso","LowerTorso"},
+    {"UpperTorso","LeftUpperArm"},{"LeftUpperArm","LeftLowerArm"},{"LeftLowerArm","LeftHand"},
+    {"UpperTorso","RightUpperArm"},{"RightUpperArm","RightLowerArm"},{"RightLowerArm","RightHand"},
+    {"LowerTorso","LeftUpperLeg"},{"LeftUpperLeg","LeftLowerLeg"},{"LeftLowerLeg","LeftFoot"},
+    {"LowerTorso","RightUpperLeg"},{"RightUpperLeg","RightLowerLeg"},{"RightLowerLeg","RightFoot"},
+}
+
+RS.RenderStepped:Connect(function()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if not unlocked then hideESP(p); continue end
+        if not isEnemy(p) then hideESP(p); continue end
+        local char = getC(p); local hrp = getR(p); local hum = getH(p)
+        if not char or not hrp or not hum or hum.Health <= 0 then hideESP(p); continue end
+
+        -- Check if ANY esp feature is on for this player
+        local anyOn = S.ESPOn or S.ESPFillOn or S.ESPSkeleton or S.ESPHpBar or S.ESPNameTag
+        if not anyOn then hideESP(p); continue end
+
+        -- Sniper Arena: all players are always in workspace (no lobby phase)
+
+        -- Distance limit
+        if Root then
+            local dist = (hrp.Position - Root.Position).Magnitude
+            if dist > S.ESPMaxDist then hideESP(p); continue end
+        end
+
+        if not espData[p] then mkESP(p) end
+        local d = espData[p]; if not d then continue end
+        local cv = cam()
+        local t  = cv:WorldToViewportPoint(hrp.Position + Vector3.new(0, 2.5, 0))
+        local b  = cv:WorldToViewportPoint(hrp.Position - Vector3.new(0, 3, 0))
+        if t.Z <= 0 then hideESP(p); continue end
+        local h  = math.max(b.Y - t.Y, 10)
+        local w  = h * 0.55
+        local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+
+        -- Fill box (independent toggle)
+        if S.ESPFillOn then
+            d.fill.Color        = S.ESPFillColor
+            d.fill.Transparency = math.clamp(S.ESPFillTransp / 100, 0, 0.99)
+            d.fill.Position     = Vector2.new(t.X - w/2, t.Y)
+            d.fill.Size         = Vector2.new(w, h)
+            d.fill.Visible      = true
+        else
+            d.fill.Visible = false
+        end
+
+        -- Outline box (independent toggle)
+        if S.ESPOn then
+            d.box.Color     = S.ESPBoxColor
+            d.box.Thickness = math.clamp(S.ESPBoxThickness, 1, 6)
+            d.box.Position  = Vector2.new(t.X - w/2, t.Y)
+            d.box.Size      = Vector2.new(w, h)
+            d.box.Visible   = true
+        else
+            d.box.Visible = false
+        end
+
+        -- Health bar (independent toggle)
+        if S.ESPHpBar then
+            local fh = h * hp
+            local hpR = math.floor(255*(1-hp)); local hpG = math.floor(255*hp)
+            d.hpBg.Position  = Vector2.new(t.X - w/2 - 6, t.Y)
+            d.hpBg.Size      = Vector2.new(4, h)
+            d.hpBg.Visible   = true
+            d.hpFill.Position = Vector2.new(t.X - w/2 - 6, t.Y + h - fh)
+            d.hpFill.Size    = Vector2.new(4, fh)
+            d.hpFill.Color   = Color3.fromRGB(hpR, hpG, 0)
+            d.hpFill.Visible = true
+        else
+            d.hpBg.Visible   = false
+            d.hpFill.Visible = false
+        end
+
+        -- Name tag (independent toggle)
+        if S.ESPNameTag then
+            d.name.Color    = S.ESPNameColor
+            d.name.Text     = p.DisplayName
+            d.name.Position = Vector2.new(t.X, t.Y - 16)
+            d.name.Visible  = true
+        else
+            d.name.Visible = false
+        end
+
+        -- Skeleton (independent toggle)
+        if S.ESPSkeleton and d.bones then
+            for i, pair in ipairs(BONES) do
+                local ln = d.bones[i]; if not ln then continue end
+                local pA = char:FindFirstChild(pair[1], true)
+                local pB = char:FindFirstChild(pair[2], true)
+                if pA and pB and pA:IsA("BasePart") and pB:IsA("BasePart") then
+                    local sA = cv:WorldToViewportPoint(pA.Position)
+                    local sB = cv:WorldToViewportPoint(pB.Position)
+                    if sA.Z > 0 and sB.Z > 0 then
+                        ln.From    = Vector2.new(sA.X, sA.Y)
+                        ln.To      = Vector2.new(sB.X, sB.Y)
+                        ln.Color     = S.ESPSkeletonColor
+                        ln.Thickness = math.clamp(S.ESPSkeletonThickness, 1, 6)
+                        ln.Visible   = true
+                    else
+                        ln.Visible = false
+                    end
+                else
+                    ln.Visible = false
+                end
+            end
+        elseif d.bones then
+            for _,ln in ipairs(d.bones) do ln.Visible = false end
+        end
+    end
+end)
+
+
+
+-- Noclip
+RS.Stepped:Connect(function()
+    if S.NoClip and Char then
+        for _, v in ipairs(Char:GetDescendants()) do
+            if v:IsA("BasePart") then v.CanCollide = false end
+        end
+    end
+end)
+
+-- -- EXPLOITS -----------------------------------------------------------------
+
+-- Fling on kill - launch nearest enemy when they respawn near you
+Players.PlayerAdded:Connect(function() end)
+local function hookFling(p)
+    if p == LP then return end
+    p.CharacterAdded:Connect(function(chr)
+        if not S.FlingOnKill then return end
+        task.wait(0.5)
+        if not Root then return end
+        local hrp = chr:FindFirstChild("HumanoidRootPart"); if not hrp then return end
+        local dist = (hrp.Position - Root.Position).Magnitude
+        if dist > 30 then return end
+        pcall(function()
+            local bv = Instance.new("BodyVelocity", hrp)
+            bv.MaxForce = Vector3.new(9e9,9e9,9e9)
+            bv.Velocity = (hrp.Position - Root.Position).Unit * 600 + Vector3.new(0,300,0)
+            game:GetService("Debris"):AddItem(bv, 0.2)
+        end)
+    end)
+end
+for _, p in ipairs(Players:GetPlayers()) do hookFling(p) end
+Players.PlayerAdded:Connect(hookFling)
+
+-- -- GUI HELPERS ---------------------------------------------------------------
+local RED    = Color3.fromRGB(200, 0, 0)
+local REDHOV = Color3.fromRGB(230, 0, 0)
+local BG0    = Color3.fromRGB(8,  0, 0)
+local BG1    = Color3.fromRGB(16, 0, 0)
+local BG2    = Color3.fromRGB(22, 0, 0)
+local TXT    = Color3.fromRGB(220, 220, 220)
+local SUB    = Color3.fromRGB(110, 110, 110)
+
+local function tw(o, p, t) pcall(function() TS:Create(o, TweenInfo.new(t or .18, Enum.EasingStyle.Quad), p):Play() end) end
+
+local function fr(par, sz, pos, col, r)
+    local f = Instance.new("Frame", par)
+    f.Size = sz; f.Position = pos or UDim2.new(0,0,0,0)
+    f.BackgroundColor3 = col or BG1; f.BorderSizePixel = 0
+    -- Active = false by default so background frames don't eat mouse input
+    if r then Instance.new("UICorner", f).CornerRadius = UDim.new(0, r) end
+    return f
+end
+
+local function lbl(par, txt, sz, col, xa)
+    local l = Instance.new("TextLabel", par); l.Size = UDim2.new(1,0,1,0)
+    l.BackgroundTransparency = 1; l.Text = txt; l.Font = Enum.Font.GothamBold
+    l.TextSize = sz or 12; l.TextColor3 = col or TXT
+    l.TextXAlignment = xa or Enum.TextXAlignment.Left
+    return l
+end
+
+-- Toggle - TextButton track so mouse buttons always register even over GUI
+local function mkToggle(page, txt, key, cb)
+    local row = fr(page, UDim2.new(1,-8,0,36), nil, BG2, 7)
+    local lb  = lbl(row, txt, 12, TXT); lb.Size = UDim2.new(1,-60,1,0); lb.Position = UDim2.new(0,10,0,0)
+    -- TextButton: receives ALL mouse buttons natively, no Active hacks needed
+    local trk = Instance.new("TextButton", row)
+    trk.Size = UDim2.new(0,44,0,20); trk.Position = UDim2.new(1,-52,0.5,-10)
+    trk.BackgroundColor3 = Color3.fromRGB(30,30,30); trk.Text = ""
+    trk.AutoButtonColor = false
+    Instance.new("UICorner", trk).CornerRadius = UDim.new(1,0)
+    local kn = fr(trk, UDim2.new(0,16,0,16), UDim2.new(0,2,0.5,-8), Color3.fromRGB(110,110,110), 8)
+    local function set(on)
+        S[key] = on
+        tw(kn,  {Position = on and UDim2.new(1,-18,0.5,-8) or UDim2.new(0,2,0.5,-8)})
+        tw(trk, {BackgroundColor3 = on and RED or Color3.fromRGB(30,30,30)})
+        tw(kn,  {BackgroundColor3 = on and Color3.new(1,1,1) or Color3.fromRGB(110,110,110)})
+        if cb then pcall(cb, on) end
+    end
+    -- All three buttons fire on a TextButton
+    trk.MouseButton1Click:Connect(function() set(not S[key]) end)
+    trk.MouseButton2Click:Connect(function() set(not S[key]) end)
+    -- MB3 via InputBegan (TextButton doesn't have MouseButton3Click)
+    trk.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton3 then
+            set(not S[key])
+        end
+    end)
+    return set
+end
+
+-- Slider
+local function mkSlider(page, txt, key, mn, mx, cb)
+    local row = fr(page, UDim2.new(1,-8,0,48), nil, BG2, 7)
+    local lb  = lbl(row, txt, 11, SUB); lb.Size = UDim2.new(1,-52,0,20); lb.Position = UDim2.new(0,10,0,2)
+    local vl  = Instance.new("TextLabel", row)
+    vl.Size = UDim2.new(0,38,0,20); vl.Position = UDim2.new(1,-44,0,2)
+    vl.BackgroundTransparency = 1; vl.Font = Enum.Font.GothamBold; vl.TextSize = 11
+    vl.TextColor3 = RED; vl.TextXAlignment = Enum.TextXAlignment.Right
+    local trk  = fr(row, UDim2.new(1,-18,0,4), UDim2.new(0,9,0,32), Color3.fromRGB(35,0,0), 2)
+    local fill = fr(trk, UDim2.new(0,0,1,0), nil, RED, 2)
+    local kn   = fr(trk, UDim2.new(0,12,0,12), UDim2.new(0,-6,0.5,-6), Color3.new(1,1,1), 6); kn.ZIndex = 3
+    local function setV(pct)
+        pct = math.clamp(pct,0,1); local v = math.floor(mn+(mx-mn)*pct)
+        S[key] = v; fill.Size = UDim2.new(pct,0,1,0); kn.Position = UDim2.new(pct,-6,0.5,-6)
+        vl.Text = tostring(v); if cb then pcall(cb, v) end
+    end
+    setV((S[key]-mn)/(mx-mn))
+    local drag = false
+    local function slide(x) setV((x - trk.AbsolutePosition.X) / trk.AbsoluteSize.X) end
+    trk.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then drag=true; slide(i.Position.X) end end)
+    kn.InputBegan:Connect(function(i)  if i.UserInputType == Enum.UserInputType.MouseButton1 then drag=true end end)
+    UIS.InputChanged:Connect(function(i) if drag and i.UserInputType == Enum.UserInputType.MouseMovement then slide(i.Position.X) end end)
+    UIS.InputEnded:Connect(function(i)   if i.UserInputType == Enum.UserInputType.MouseButton1 then drag=false end end)
+end
+
+-- Hold-key / mouse button picker
+-- Uses a Frame with InputBegan instead of TextButton.MouseButton1Click
+-- so ALL mouse buttons (MB1 MB2 MB3 and keyboard) can be captured cleanly.
+local MB_NAMES = {
+    [1]="Mouse 1 (Left)",
+    [2]="Mouse 2 (Right)",
+    [3]="Mouse 3 (Middle)",
+}
+local MB_TYPES = {
+    [Enum.UserInputType.MouseButton1]=1,
+    [Enum.UserInputType.MouseButton2]=2,
+    [Enum.UserInputType.MouseButton3]=3,
+}
+
+
+local function mkKeybind(page, txt, keyK, mbK)
+    local row = fr(page, UDim2.new(1,-8,0,36), nil, BG2, 7)
+    local lb  = lbl(row, txt, 11, SUB); lb.Size = UDim2.new(0.5,0,1,0); lb.Position = UDim2.new(0,10,0,0)
+
+    -- TextButton so ALL mouse buttons work without Active hacks
+    local btnFrame = Instance.new("TextButton", row)
+    btnFrame.Size = UDim2.new(0,145,0,24); btnFrame.Position = UDim2.new(1,-153,0.5,-12)
+    btnFrame.BackgroundColor3 = Color3.fromRGB(25,0,0); btnFrame.Text = ""
+    btnFrame.AutoButtonColor = false
+    Instance.new("UICorner", btnFrame).CornerRadius = UDim.new(0,6)
+    Instance.new("UIStroke", btnFrame).Color = Color3.fromRGB(80,0,0)
+    local btnLbl = Instance.new("TextLabel", btnFrame)
+    btnLbl.Size = UDim2.new(1,0,1,0); btnLbl.BackgroundTransparency = 1
+    btnLbl.Font = Enum.Font.GothamBold; btnLbl.TextSize = 10
+    btnLbl.TextColor3 = Color3.fromRGB(170,170,170)
+    btnLbl.Text = "NOT SET  (disabled)"
+
+    local function refresh()
+        if S[mbK] then btnLbl.Text = MB_NAMES[S[mbK]] or ("MB"..S[mbK])
+        elseif S[keyK] then btnLbl.Text = tostring(S[keyK]):gsub("Enum.KeyCode.","")
+        else btnLbl.Text = "NOT SET  (disabled)" end
+        btnLbl.TextColor3 = Color3.fromRGB(170,170,170)
+    end
+    refresh()
+
+    local listening = false
+
+    local function openPicker()
+        if listening then return end
+        listening = true; bindListening = true
+        btnLbl.Text = "[ press any key or MB ]"
+        btnLbl.TextColor3 = Color3.fromRGB(255,200,0)
+        tw(btnFrame, {BackgroundColor3 = Color3.fromRGB(50,20,0)})
+        -- task.defer so the opening click itself isn't captured
+        task.defer(function()
+            local conn; conn = UIS.InputBegan:Connect(function(i2, gp)
+                -- For mouse buttons: always capture even if gp=true (GUI processed)
+                -- For keyboard: skip if game processed (gp=true) to avoid conflicts
+                local isMouse = MB_TYPES[i2.UserInputType] ~= nil
+                if gp and not isMouse then return end
+                conn:Disconnect()
+                listening = false; bindListening = false
+                tw(btnFrame, {BackgroundColor3 = Color3.fromRGB(25,0,0)})
+                local mbN = MB_TYPES[i2.UserInputType]
+                if i2.KeyCode == Enum.KeyCode.Backspace or i2.KeyCode == Enum.KeyCode.Delete then
+                    S[keyK] = nil; S[mbK] = nil
+                elseif mbN then
+                    S[keyK] = nil; S[mbK] = mbN
+                elseif i2.UserInputType == Enum.UserInputType.Keyboard
+                       and i2.KeyCode ~= Enum.KeyCode.Unknown then
+                    S[keyK] = i2.KeyCode; S[mbK] = nil
+                end
+                refresh()
+            end)
+        end)
+    end
+
+    -- TextButton events fire for any mouse button - most reliable approach
+    btnFrame.MouseButton1Click:Connect(openPicker)
+    btnFrame.MouseButton2Click:Connect(openPicker)
+    btnFrame.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton3 then openPicker() end
+    end)
+end
+
+-- Section label
+local function mkSec(page, txt)
+    local f = Instance.new("Frame", page); f.Size = UDim2.new(1,-8,0,20); f.BackgroundTransparency = 1
+    local l = lbl(f, txt:upper(), 9, Color3.fromRGB(160,0,0))
+    l.Position = UDim2.new(0,6,0,0)
+end
+
+-- Scrolling page
+local function mkPage(parent)
+    local sf = Instance.new("ScrollingFrame", parent)
+    sf.Size = UDim2.new(1,0,1,0); sf.BackgroundTransparency = 1; sf.BorderSizePixel = 0
+    sf.ScrollBarThickness = 3; sf.ScrollBarImageColor3 = RED
+    sf.CanvasSize = UDim2.new(0,0,0,0); sf.AutomaticCanvasSize = Enum.AutomaticSize.Y; sf.Visible = false
+    sf.Active = false   -- don't eat mouse input on empty scroll area
+    local ll = Instance.new("UIListLayout", sf); ll.Padding = UDim.new(0,4)
+    local pad = Instance.new("UIPadding", sf)
+    pad.PaddingTop = UDim.new(0,5); pad.PaddingLeft = UDim.new(0,4); pad.PaddingRight = UDim.new(0,4)
+    return sf
+end
+
+-- -- KEY FRAME -----------------------------------------------------------------
+local kF = fr(SG, UDim2.new(0,310,0,255), UDim2.new(0.5,-155,0.5,-128), BG0, 14)
+local kStroke = Instance.new("UIStroke", kF); kStroke.Color = RED; kStroke.Thickness = 2
+task.spawn(function()
+    while kF and kF.Parent do
+        tw(kStroke,{Transparency=0.7},1); task.wait(1.1)
+        tw(kStroke,{Transparency=0},1);   task.wait(1.1)
+    end
+end)
+
+lbl(kF, "ECLIPSE HUB", 22, RED, Enum.TextXAlignment.Center).Size = UDim2.new(1,0,0,46)
+local kSub = lbl(kF, "Sniper Arena Edition", 12, SUB, Enum.TextXAlignment.Center)
+kSub.Size = UDim2.new(1,0,0,18); kSub.Position = UDim2.new(0,0,0,44)
+
+local kBox = Instance.new("TextBox", kF)
+kBox.Size = UDim2.new(0,230,0,36); kBox.Position = UDim2.new(0.5,-115,0,72)
+kBox.PlaceholderText = "Enter key..."; kBox.BackgroundColor3 = BG1
+kBox.TextColor3 = TXT; kBox.PlaceholderColor3 = SUB
+kBox.Font = Enum.Font.Gotham; kBox.TextSize = 13; kBox.ClearTextOnFocus = false
+Instance.new("UICorner", kBox).CornerRadius = UDim.new(0,8)
+Instance.new("UIStroke", kBox).Color = Color3.fromRGB(60,0,0)
+
+local kBtn = Instance.new("TextButton", kF)
+kBtn.Size = UDim2.new(0,230,0,34); kBtn.Position = UDim2.new(0.5,-115,0,116)
+kBtn.Text = "UNLOCK"; kBtn.Font = Enum.Font.GothamBold; kBtn.TextSize = 14
+kBtn.BackgroundColor3 = RED; kBtn.TextColor3 = Color3.new(1,1,1); kBtn.AutoButtonColor = false
+Instance.new("UICorner", kBtn).CornerRadius = UDim.new(0,8)
+kBtn.MouseEnter:Connect(function() tw(kBtn,{BackgroundColor3=REDHOV}) end)
+kBtn.MouseLeave:Connect(function() tw(kBtn,{BackgroundColor3=RED}) end)
+
+-- Discord button
+local dBtn = Instance.new("TextButton", kF)
+dBtn.Size = UDim2.new(0,230,0,30); dBtn.Position = UDim2.new(0.5,-115,0,158)
+dBtn.Text = "DISCORD"; dBtn.Font = Enum.Font.GothamBold; dBtn.TextSize = 13
+dBtn.BackgroundColor3 = Color3.fromRGB(30,0,0); dBtn.TextColor3 = TXT; dBtn.AutoButtonColor = false
+Instance.new("UICorner", dBtn).CornerRadius = UDim.new(0,8)
+Instance.new("UIStroke", dBtn).Color = Color3.fromRGB(80,0,0)
+dBtn.MouseEnter:Connect(function() tw(dBtn,{BackgroundColor3=Color3.fromRGB(50,0,0)}) end)
+dBtn.MouseLeave:Connect(function() tw(dBtn,{BackgroundColor3=Color3.fromRGB(30,0,0)}) end)
+dBtn.MouseButton1Click:Connect(function()
+    pcall(function() setclipboard("https://discord.gg/EuTNqyGSsn") end)
+    dBtn.Text = "Copied!"; dBtn.TextColor3 = Color3.fromRGB(80,255,120)
+    task.delay(3, function()
+        if dBtn and dBtn.Parent then
+            dBtn.Text = "discord.gg/EuTNqyGSsn"
+            dBtn.TextColor3 = Color3.fromRGB(150,150,255)
+        end
+    end)
+end)
+
+local kErr = Instance.new("TextLabel", kF)
+kErr.Size = UDim2.new(1,-20,0,30); kErr.Position = UDim2.new(0,10,0,197)
+kErr.BackgroundTransparency = 1; kErr.Text = ""
+kErr.Font = Enum.Font.Gotham; kErr.TextSize = 11
+kErr.TextColor3 = Color3.fromRGB(255,80,80); kErr.TextWrapped = true
+
+-- -- MAIN HUB ------------------------------------------------------------------
+local hub = fr(SG, UDim2.new(0,620,0,400), UDim2.new(0.5,-310,0.5,-200), BG0, 14)
+hub.Active = false   -- don't consume mouse input on background, let it reach UIS.InputBegan
+hub.Visible = false
+local hubStroke = Instance.new("UIStroke", hub); hubStroke.Color = RED; hubStroke.Thickness = 1.5
+
+local tbar = fr(hub, UDim2.new(1,0,0,36), nil, BG1, 14)
+lbl(tbar, "Eclipse Hub  |  Sniper Arena", 13, RED, Enum.TextXAlignment.Left).Position = UDim2.new(0,12,0,0)
+
+-- Close + minimize
+local function hBtn(txt, xo, col)
+    local b = Instance.new("TextButton", tbar)
+    b.Size = UDim2.new(0,24,0,24); b.Position = UDim2.new(1,xo,0.5,-12)
+    b.Text = txt; b.Font = Enum.Font.GothamBold; b.TextSize = 12
+    b.BackgroundColor3 = col; b.TextColor3 = Color3.new(1,1,1); b.AutoButtonColor = false
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0,5); return b
+end
+hBtn("X",-30,Color3.fromRGB(180,0,0)).MouseButton1Click:Connect(function()
+    for p in pairs(espData) do removeESP(p) end
+    pcall(function() if fov then fov:Remove() end end)
+    SG:Destroy()
+end)
+local minimized = false
+hBtn("-",-58,Color3.fromRGB(70,0,0)).MouseButton1Click:Connect(function() hub.Visible=false; minimized=true end)
+UIS.InputBegan:Connect(function(i,gp)
+    if gp then return end
+    if i.KeyCode == Enum.KeyCode.RightShift and minimized then hub.Visible=true; minimized=false end
+end)
+do  -- drag
+    local drag,ds,dp
+    tbar.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then drag=true;ds=i.Position;dp=hub.Position end end)
+    UIS.InputChanged:Connect(function(i) if drag and i.UserInputType==Enum.UserInputType.MouseMovement then local d=i.Position-ds; hub.Position=UDim2.new(dp.X.Scale,dp.X.Offset+d.X,dp.Y.Scale,dp.Y.Offset+d.Y) end end)
+    UIS.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then drag=false end end)
+end
+
+-- Sidebar + tabs
+local sidebar = fr(hub, UDim2.new(0,120,1,-42), UDim2.new(0,4,0,38), BG1, 10)
+sidebar.Active = false
+local content = Instance.new("Frame", hub)
+content.Size = UDim2.new(1,-128,1,-42); content.Position = UDim2.new(0,126,0,38)
+content.BackgroundTransparency = 1; content.Active = false
+
+local TABS = {"Aimbot","ESP","Movement","Dashboard","Codes"}
+local pages, tabBtns = {}, {}
+for i, name in ipairs(TABS) do
+    local btn = Instance.new("TextButton", sidebar)
+    btn.Size = UDim2.new(1,-8,0,32); btn.Position = UDim2.new(0,4,0,(i-1)*36+4)
+    btn.Text = name; btn.Font = Enum.Font.GothamBold; btn.TextSize = 11
+    btn.AutoButtonColor = false; btn.BackgroundColor3 = Color3.fromRGB(0,0,0)
+    btn.TextColor3 = Color3.fromRGB(140,140,140); btn.TextXAlignment = Enum.TextXAlignment.Left
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,7)
+    Instance.new("UIPadding", btn).PaddingLeft = UDim.new(0,10)
+    local pg = mkPage(content); pages[name] = pg; tabBtns[name] = btn
+    btn.MouseButton1Click:Connect(function()
+        for _,p in pairs(pages)   do p.Visible=false end
+        for _,b in pairs(tabBtns) do tw(b,{BackgroundColor3=Color3.fromRGB(0,0,0),TextColor3=Color3.fromRGB(140,140,140)}) end
+        pg.Visible=true; tw(btn,{BackgroundColor3=RED,TextColor3=Color3.new(1,1,1)})
+    end)
+end
+local function showTab(n) tabBtns[n]:MouseButton1Click() end
+
+-- -- COLOR PICKER (defined before any tab uses it) ----------------------------
+local SWATCHES = {
+    Color3.fromRGB(255,50,50),   Color3.fromRGB(255,255,255),
+    Color3.fromRGB(50,200,255),  Color3.fromRGB(255,220,0),
+    Color3.fromRGB(50,255,100),  Color3.fromRGB(200,50,255),
+    Color3.fromRGB(255,130,0),   Color3.fromRGB(255,100,180),
+    Color3.fromRGB(0,200,220),   Color3.fromRGB(100,255,200),
+}
+local function mkColorPicker(page, txt, stateKey)
+    local outer = fr(page, UDim2.new(1,-8,0,54), nil, BG2, 7)
+    local lb    = lbl(outer, txt, 11, SUB)
+    lb.Size = UDim2.new(1,0,0,18); lb.Position = UDim2.new(0,10,0,3)
+    local swContainer = fr(outer, UDim2.new(1,-20,0,24), UDim2.new(0,10,0,24), BG2, 0)
+    swContainer.BackgroundTransparency = 1
+    local ll = Instance.new("UIListLayout", swContainer)
+    ll.FillDirection = Enum.FillDirection.Horizontal
+    ll.Padding = UDim.new(0, 4)
+    ll.SortOrder = Enum.SortOrder.LayoutOrder
+    local allSwatches = {}
+    for i, col in ipairs(SWATCHES) do
+        local sw = fr(swContainer, UDim2.new(0,22,0,22), nil, col, 4)
+        sw.Active = true  -- must be true to receive InputBegan
+        sw.LayoutOrder = i
+        local ss = Instance.new("UIStroke", sw); ss.Thickness=0; ss.Color=Color3.new(1,1,1)
+        table.insert(allSwatches, {sw=sw, ss=ss, col=col})
+        sw.InputBegan:Connect(function(inp)
+            if inp.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+            S[stateKey] = col
+            for _, entry in ipairs(allSwatches) do
+                entry.ss.Thickness = (entry.sw == sw) and 2.5 or 0
+            end
+        end)
+        sw.MouseEnter:Connect(function() tw(ss,{Thickness=2}) end)
+        sw.MouseLeave:Connect(function()
+            if S[stateKey] ~= col then tw(ss,{Thickness=0}) end
+        end)
+    end
+    return outer
+end
+
+-- -- AIMBOT TAB ----------------------------------------------------------------
+mkSec(pages["Aimbot"], "Aimbot")
+mkToggle(pages["Aimbot"], "Aimbot", "Aimbot")
+mkKeybind(pages["Aimbot"], "Hold Key to Activate", "AimKey", "AimMB")
+
+mkSec(pages["Aimbot"], "Settings")
+mkToggle(pages["Aimbot"], "Draw FOV Circle", "ShowFOV")
+mkSlider(pages["Aimbot"], "FOV Radius", "FOV", 30, 500)
+mkColorPicker(pages["Aimbot"], "FOV Color", "FOVColor")
+mkSlider(pages["Aimbot"], "Smoothness  (lower = harder lock)", "Smooth", 1, 50)
+mkToggle(pages["Aimbot"], "Aim at Body instead of Head", "_aimBody",
+    function(on) S.AimPart = on and "HumanoidRootPart" or "Head" end)
+mkToggle(pages["Aimbot"], "Team Check", "TeamCheck")
+mkToggle(pages["Aimbot"], "Target Line in FOV", "TargetLine")
+mkColorPicker(pages["Aimbot"], "Line Color", "TargetLineColor")
+
+mkSec(pages["Aimbot"], "Prediction")
+mkToggle(pages["Aimbot"], "Velocity Prediction", "Prediction")
+mkSlider(pages["Aimbot"], "Predict Strength  (frames ahead)", "PredictStrength", 1, 20)
+
+mkSec(pages["Aimbot"], "Anti-Aim")
+mkToggle(pages["Aimbot"], "Anti-Aim", "AntiAim")
+-- Mode picker: three pill buttons
+do
+    local row = fr(pages["Aimbot"], UDim2.new(1,-8,0,36), nil, BG2, 7)
+    local lb  = lbl(row, "Mode", 11, SUB); lb.Size=UDim2.new(0,50,1,0); lb.Position=UDim2.new(0,10,0,0)
+    local modes = {"Spin","Jitter","Flat"}
+    local pills = {}
+    for i, mode in ipairs(modes) do
+        local btn = Instance.new("TextButton", row)
+        btn.Size = UDim2.new(0,68,0,24); btn.Position = UDim2.new(0, 56+(i-1)*74, 0.5,-12)
+        btn.Text = mode; btn.Font = Enum.Font.GothamBold; btn.TextSize = 11
+        btn.AutoButtonColor = false; btn.TextColor3 = TXT
+        btn.BackgroundColor3 = S.AntiAimMode==mode and RED or Color3.fromRGB(25,0,0)
+        Instance.new("UICorner",btn).CornerRadius=UDim.new(0,6)
+        Instance.new("UIStroke",btn).Color=Color3.fromRGB(80,0,0)
+        pills[mode] = btn
+        btn.MouseButton1Click:Connect(function()
+            S.AntiAimMode = mode
+            for m, p in pairs(pills) do
+                tw(p, {BackgroundColor3 = m==mode and RED or Color3.fromRGB(25,0,0)})
+            end
+        end)
+    end
+end
+
+mkSec(pages["Aimbot"], "Triggerbot")
+mkToggle(pages["Aimbot"], "Triggerbot", "TriggerBot")
+mkKeybind(pages["Aimbot"], "Hold Key to Activate", "TriggerKey", "TriggerMB")
+mkSlider(pages["Aimbot"], "Fire Delay (ms)", "TriggerDelay", 10, 500)
+
+-- -- ESP TAB -------------------------------------------------------------------
+mkSec(pages["ESP"], "Features")
+mkToggle(pages["ESP"], "Box Outline",        "ESPOn")
+mkToggle(pages["ESP"], "Filled Box",         "ESPFillOn")
+mkToggle(pages["ESP"], "Health Bar",         "ESPHpBar")
+mkToggle(pages["ESP"], "Name Tag",           "ESPNameTag")
+mkToggle(pages["ESP"], "Skeleton",           "ESPSkeleton")
+mkSlider(pages["ESP"], "Max Distance (studs)", "ESPMaxDist", 50, 1000)
+
+mkSec(pages["ESP"], "Box Style")
+mkSlider(pages["ESP"], "Box Thickness",      "ESPBoxThickness", 1, 6)
+mkColorPicker(pages["ESP"], "Box Color",     "ESPBoxColor")
+
+mkSec(pages["ESP"], "Fill Style")
+mkSlider(pages["ESP"], "Fill Transparency",  "ESPFillTransp", 0, 99)
+mkColorPicker(pages["ESP"], "Fill Color",    "ESPFillColor")
+
+mkSec(pages["ESP"], "Skeleton Style")
+mkSlider(pages["ESP"],      "Skeleton Thickness", "ESPSkeletonThickness", 1, 6)
+mkColorPicker(pages["ESP"], "Skeleton Color",     "ESPSkeletonColor")
+
+mkSec(pages["ESP"], "Text Style")
+mkColorPicker(pages["ESP"], "Name Color",    "ESPNameColor")
+
+-- -- MOVEMENT TAB --------------------------------------------------------------
+mkSec(pages["Movement"], "Noclip")
+mkToggle(pages["Movement"], "Noclip", "NoClip")
+
+mkSec(pages["Movement"], "Combat")
+mkToggle(pages["Movement"], "Fling on Kill", "FlingOnKill")
+
+-- -- DASHBOARD TAB ------------------------------------------------------------
+-- Avatar card
+local dash = pages["Dashboard"]
+
+local card = fr(dash, UDim2.new(1,-8,0,96), nil, BG2, 8)
+Instance.new("UIStroke", card).Color = Color3.fromRGB(80,0,0)
+
+local avi = Instance.new("ImageLabel", card)
+avi.Size = UDim2.new(0,78,0,78); avi.Position = UDim2.new(0,10,0,9)
+avi.BackgroundColor3 = BG1; avi.BorderSizePixel = 0; avi.ScaleType = Enum.ScaleType.Fit
+Instance.new("UICorner", avi).CornerRadius = UDim.new(0,8)
+Instance.new("UIStroke", avi).Color = Color3.fromRGB(80,0,0)
+task.spawn(function()
+    local ok, img = pcall(function()
+        return Players:GetUserThumbnailAsync(LP.UserId, Enum.ThumbnailType.AvatarBust, Enum.ThumbnailSize.Size420x420)
+    end)
+    if ok then avi.Image = img end
+end)
+
+local function cardLbl(txt, y, sz, col)
+    local l = lbl(card, txt, sz or 11, col or TXT, Enum.TextXAlignment.Left)
+    l.Size = UDim2.new(1,-100,0,16); l.Position = UDim2.new(0,96,0,y)
+    l.TextTruncate = Enum.TextTruncate.AtEnd
+end
+cardLbl("@"..LP.Name,         10, 14, RED)
+cardLbl(LP.DisplayName,        28, 11, Color3.fromRGB(160,160,160))
+cardLbl("ID: "..LP.UserId,     45, 10, Color3.fromRGB(100,100,100))
+local ag = LP.AccountAge
+cardLbl((ag>=365 and math.floor(ag/365).."y " or "")..math.floor((ag%365)/30).."mo old", 61, 10, Color3.fromRGB(100,100,100))
+
+-- Stat cards helper
+local function statCard(parent, icon, sub, xScale, xOff, yOff, w)
+    local c2 = fr(parent, UDim2.new(xScale,-4,0,60), UDim2.new(0,xOff,0,yOff), Color3.fromRGB(18,0,0), 7)
+    c2.Size = UDim2.new(xScale,-4,0,60)
+    Instance.new("UIStroke", c2).Color = Color3.fromRGB(60,0,0)
+    local ic = lbl(c2, icon, 20, RED, Enum.TextXAlignment.Left); ic.Size=UDim2.new(0,26,0,26); ic.Position=UDim2.new(0,6,0,5)
+    local vl = lbl(c2, "0", 15, TXT, Enum.TextXAlignment.Left); vl.Size=UDim2.new(1,-36,0,22); vl.Position=UDim2.new(0,32,0,7)
+    local sl = lbl(c2, sub, 9, SUB, Enum.TextXAlignment.Left); sl.Size=UDim2.new(1,-6,0,13); sl.Position=UDim2.new(0,6,0,43)
+    return vl, c2
+end
+
+-- Row 1: kills + session time
+local row1 = fr(dash, UDim2.new(1,-8,0,68), nil, BG0, 0); row1.BackgroundTransparency=1
+local killVL, kc  = statCard(row1,"+","kills",0.5,2,2)
+local timeVL, tc  = statCard(row1,"+","session",0.5,0,2)
+kc.Position=UDim2.new(0,2,0,2); kc.Size=UDim2.new(0.5,-4,0,60)
+tc.Position=UDim2.new(0.5,2,0,2); tc.Size=UDim2.new(0.5,-4,0,60)
+
+-- Row 2: ping + player count
+local row2 = fr(dash, UDim2.new(1,-8,0,68), nil, BG0, 0); row2.BackgroundTransparency=1
+local pingVL, pgc = statCard(row2,"+","ping (ms)",0.5,2,2)
+local plrVL,  plc = statCard(row2,"+","in server",0.5,0,2)
+pgc.Position=UDim2.new(0,2,0,2); pgc.Size=UDim2.new(0.5,-4,0,60)
+plc.Position=UDim2.new(0.5,2,0,2); plc.Size=UDim2.new(0.5,-4,0,60)
+
+-- Live update
+local SessionKills = 0; local SessionStart = os.time()
+local function trackKills(p)
+    if p==LP then return end
+    local function hook(char)
+        local h=char:WaitForChild("Humanoid",10)
+        if h then h.Died:Connect(function() if isEnemy(p) then SessionKills+=1 end end) end
+    end
+    p.CharacterAdded:Connect(hook)
+    if p.Character then hook(p.Character) end
+end
+for _,p in ipairs(Players:GetPlayers()) do trackKills(p) end
+Players.PlayerAdded:Connect(trackKills)
+
+task.spawn(function()
+    while task.wait(1) do pcall(function()
+        if killVL and killVL.Parent then killVL.Text = tostring(SessionKills) end
+        if timeVL and timeVL.Parent then
+            local e = os.time()-SessionStart
+            timeVL.Text = math.floor(e/60).."m "..e%60 .."s"
+        end
+        if pingVL and pingVL.Parent then
+            local ping = math.floor(game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue())
+            pingVL.Text = tostring(ping)
+            pingVL.TextColor3 = ping<80 and Color3.fromRGB(80,255,80) or ping<150 and Color3.fromRGB(255,200,0) or Color3.fromRGB(255,80,80)
+        end
+        if plrVL and plrVL.Parent then plrVL.Text = #Players:GetPlayers().."/"..Players.MaxPlayers end
+    end) end
+end)
+
+-- -- DASHBOARD ACTIONS --------------------------------------------------------
+local function mkDashBtn(parent, txt, col, fn)
+    local btn = Instance.new("TextButton", parent)
+    btn.Size = UDim2.new(1,-8,0,36); btn.BackgroundColor3 = col
+    btn.Text = txt; btn.Font = Enum.Font.GothamBold; btn.TextSize = 13
+    btn.TextColor3 = Color3.new(1,1,1); btn.AutoButtonColor = false
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,8)
+    btn.MouseEnter:Connect(function() tw(btn,{BackgroundColor3=col:Lerp(Color3.new(1,1,1),.12)}) end)
+    btn.MouseLeave:Connect(function() tw(btn,{BackgroundColor3=col}) end)
+    btn.MouseButton1Click:Connect(function() fn(btn) end)
+end
+
+mkDashBtn(dash, "REJOIN", Color3.fromRGB(140,80,0), function(btn)
+    btn.Text = "Rejoining..."
+    task.delay(0.5, function()
+        pcall(function()
+            game:GetService("TeleportService"):Teleport(game.PlaceId, LP)
+        end)
+    end)
+end)
+
+mkDashBtn(dash, "DISCONNECT", Color3.fromRGB(120,100,0), function(btn)
+    btn.Text = "Disconnecting..."
+    task.delay(0.4, function()
+        pcall(function() LP:Kick("Disconnected via Eclipse Hub") end)
+    end)
+end)
+
+mkDashBtn(dash, "KILL SCRIPT", Color3.fromRGB(130,0,0), function(btn)
+    btn.Text = "Unloading..."
+    task.delay(0.3, function()
+        pcall(function()
+            -- clean up drawings
+            if fov        then fov:Remove()        end
+            if targetLine then targetLine:Remove()  end
+            for _, p in ipairs(Players:GetPlayers()) do removeESP(p) end
+            -- reset state
+            S.Aimbot     = false
+            S.TriggerBot = false
+            S.AntiAim    = false
+            S.ESPOn      = false
+            S.ESPSkeleton= false
+            S.ESPHpBar   = false
+            S.ESPNameTag = false
+            S.ESPFillOn  = false
+            S.NoClip     = false
+            S.FlingOnKill= false
+            pcall(function() workspace.Gravity = 196.2 end)
+        end)
+        pcall(function() SG:Destroy() end)
+    end)
+end)
+
+-- -- CODES TAB -----------------------------------------------------------------
+local codesPage = pages["Codes"]
+
+-- Sniper Arena has no promo codes - show misc utilities instead
+local RIVALS_CODES = {}  -- empty, no codes for this game
+
+-- Finds and fires the Rivals code redemption remote
+local function tryCode(code)
+    local RS2 = game:GetService("ReplicatedStorage")
+    for _, v in ipairs(RS2:GetDescendants()) do
+        if v:IsA("RemoteFunction") or v:IsA("RemoteEvent") then
+            local n = v.Name:lower()
+            if n:find("code") or n:find("redeem") then
+                if v:IsA("RemoteFunction") then
+                    local ok = pcall(function() v:InvokeServer(code) end)
+                    if ok then return true end
+                else
+                    pcall(function() v:FireServer(code) end)
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Tries to auto-click all unclaimed in-game rewards from patch notes
+-- Rivals stores these as RemoteEvents named "ClaimReward" or similar
+local function claimInGameRewards()
+    local RS2 = game:GetService("ReplicatedStorage")
+    local claimed = 0
+    -- Look for reward claim remotes
+    for _, v in ipairs(RS2:GetDescendants()) do
+        if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
+            local n = v.Name:lower()
+            if n:find("reward") or n:find("claim") or n:find("patch") or n:find("changelognote") then
+                pcall(function()
+                    if v:IsA("RemoteFunction") then
+                        v:InvokeServer()
+                    else
+                        v:FireServer()
+                    end
+                    claimed += 1
+                end)
+                task.wait(0.2)
+            end
+        end
+    end
+    return claimed
+end
+
+-- Status bar
+local cStat = fr(codesPage, UDim2.new(1,-8,0,32), nil, BG2, 6)
+local cStatLbl = lbl(cStat, "Sniper Arena has no promo codes", 10, SUB, Enum.TextXAlignment.Center)
+cStatLbl.Size = UDim2.new(1,0,1,0)
+
+-- CLAIM ALL button (codes + rewards)
+local claimBtn = Instance.new("TextButton", codesPage)
+claimBtn.Size = UDim2.new(1,-8,0,40)
+claimBtn.BackgroundColor3 = Color3.fromRGB(0,130,0)
+claimBtn.Font = Enum.Font.GothamBold; claimBtn.TextSize = 14
+claimBtn.TextColor3 = Color3.new(1,1,1); claimBtn.Text = "NO CODES FOR THIS GAME"
+claimBtn.AutoButtonColor = false
+Instance.new("UICorner",claimBtn).CornerRadius = UDim.new(0,8)
+claimBtn.MouseEnter:Connect(function() tw(claimBtn,{BackgroundColor3=Color3.fromRGB(0,160,0)}) end)
+claimBtn.MouseLeave:Connect(function() tw(claimBtn,{BackgroundColor3=Color3.fromRGB(0,130,0)}) end)
+
+claimBtn.MouseButton1Click:Connect(function()
+    if not claimBtn.Active then return end
+    claimBtn.Active = false
+    task.spawn(function()
+        -- Step 1: Redeem all codes
+        for i, code in ipairs(RIVALS_CODES) do
+            claimBtn.Text = "Code " .. i .. "/" .. #RIVALS_CODES .. ": " .. code
+            cStatLbl.Text = "Redeeming: " .. code
+            cStatLbl.TextColor3 = Color3.fromRGB(255,220,0)
+            tryCode(code)
+            task.wait(0.4)
+        end
+        -- Step 2: Claim in-game rewards
+        claimBtn.Text = "Claiming in-game rewards..."
+        cStatLbl.Text = "Scanning for unclaimed rewards..."
+        cStatLbl.TextColor3 = Color3.fromRGB(100,200,255)
+        task.wait(0.3)
+        local n = claimInGameRewards()
+        -- Done
+        cStatLbl.Text = "Done! " .. #RIVALS_CODES .. " codes + " .. n .. " rewards claimed"
+        cStatLbl.TextColor3 = Color3.fromRGB(80,255,80)
+        claimBtn.Text = "CLAIM ALL CODES + REWARDS"
+        claimBtn.Active = true
+    end)
+end)
+
+-- Code list (active only, with reward info)
+local infoRow = fr(codesPage, UDim2.new(1,-8,0,40), nil, BG2, 7)
+local infoLbl = lbl(infoRow, "Sniper Arena does not have promo codes.", 11, SUB, Enum.TextXAlignment.Center)
+infoLbl.Size = UDim2.new(1,0,1,0); infoLbl.TextWrapped = true
+
+-- -- KEY CHECK -----------------------------------------------------------------
+local busy = false
+
+local function tryKey()
+    if busy then return end
+    local v = kBox.Text:match("^%s*(.-)%s*$")
+    if v == "" then kErr.Text = "Enter your key."; return end
+    if v ~= "ECLIPSEV2" then
+        kErr.Text = "Wrong key.  Hint: ECLIPSEV2"
+        tw(kBox, {BackgroundColor3 = Color3.fromRGB(40,0,0)})
+        task.spawn(function()
+            for _, ox in ipairs({-6,6,-4,4,-2,2,0}) do
+                kBox.Position = UDim2.new(0.5,-115+ox,0,72); task.wait(.05)
+            end
+            kBox.Position = UDim2.new(0.5,-115,0,72)
+        end)
+        task.delay(3, function() kErr.Text=""; tw(kBox,{BackgroundColor3=BG1}) end)
+        return
+    end
+    busy = true
+    kBtn.Active = false; kBox.Active = false; kBtn.Text = "Loading..."
+
+    -- Loading animation
+    task.spawn(function()
+        local ov = fr(kF, UDim2.new(1,0,1,0), nil, BG0, 14)
+        ov.BackgroundTransparency = 1; ov.ZIndex = 50
+        local t1 = lbl(ov,"ECLIPSE HUB",20,RED,Enum.TextXAlignment.Center); t1.Size=UDim2.new(1,0,0,28); t1.Position=UDim2.new(0,0,0,36); t1.TextTransparency=1; t1.ZIndex=51
+        local t2 = lbl(ov,"Rivals Edition",11,SUB,Enum.TextXAlignment.Center); t2.Size=UDim2.new(1,0,0,16); t2.Position=UDim2.new(0,0,0,66); t2.TextTransparency=1; t2.ZIndex=51
+        local tm = lbl(ov,"Loading...",11,Color3.fromRGB(130,130,130),Enum.TextXAlignment.Center); tm.Size=UDim2.new(1,0,0,16); tm.Position=UDim2.new(0,0,0.56,0); tm.TextTransparency=1; tm.ZIndex=51
+        local bg = fr(ov,UDim2.new(0,180,0,3),UDim2.new(0.5,-90,0.5,14),Color3.fromRGB(35,0,0),2); bg.ZIndex=51
+        local fi = fr(bg,UDim2.new(0,0,1,0),nil,RED,2); fi.ZIndex=52
+        tw(ov,{BackgroundTransparency=0.05},0.25); task.wait(0.1)
+        tw(t1,{TextTransparency=0},0.3); task.wait(0.1)
+        tw(t2,{TextTransparency=0},0.25); task.wait(0.08)
+        tw(tm,{TextTransparency=0},0.2)
+        local msgs = {"Scanning players...","Hooking aimbot...","Loading ESP...","Ready!"}
+        local step = 2 / #msgs
+        for i, m in ipairs(msgs) do
+            tm.Text = m
+            TS:Create(fi,TweenInfo.new(step*0.85,Enum.EasingStyle.Quad),{Size=UDim2.new(i/#msgs,0,1,0)}):Play()
+            task.wait(step)
+        end
+        task.wait(0.1)
+        tw(ov,{BackgroundTransparency=1},0.3)
+        tw(t1,{TextTransparency=1},0.25); tw(t2,{TextTransparency=1},0.25); tw(tm,{TextTransparency=1},0.25)
+        task.wait(0.35)
+        unlocked = true; kF.Visible = false; hub.Visible = true; showTab("Aimbot")
+        pcall(function() ov:Destroy() end)
+    end)
+end
+
+kBtn.MouseButton1Click:Connect(tryKey)
+-- task.defer prevents FocusLost (fires when you click UNLOCK) from double-triggering
+kBox.FocusLost:Connect(function(enter) if enter then task.defer(tryKey) end end)
